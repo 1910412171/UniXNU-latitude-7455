@@ -345,6 +345,12 @@ uint32_t xhci_portsc(struct xhci *x, uint32_t port)
     return xhci_rd32(x->op + PORTSC(port));
 }
 
+int xhci_port_connected(struct xhci *x, uint32_t port)
+{
+    if (!port || port > x->max_ports) return 0;
+    return (xhci_portsc(x, port) & P_CCS) != 0;
+}
+
 static void portsc_write(struct xhci *x, uint32_t port, uint32_t bits)
 {
     xhci_wr32(x->op + PORTSC(port), (xhci_portsc(x, port) & PORTSC_RW) | bits);
@@ -400,6 +406,24 @@ uint32_t xhci_wait_port(struct xhci *x, uint32_t timeout_ms)
     if (!(xhci_portsc(x, port) & P_PED)) return 0;
     if (!ready) xhci_delay_us(50 * 1000);
     return port;
+}
+
+/* The same sequence as xhci_wait_port for one named port, so a caller can bring
+ * up a second device while the root disk stays addressed on its own port. */
+int xhci_reset_port(struct xhci *x, uint32_t port)
+{
+    struct xhci_event event;
+    if (!xhci_port_connected(x, port)) return 0;
+    const uint32_t status = xhci_portsc(x, port);
+    const int superspeed = ((status >> 10) & 15) >= 4;
+    const int ready = superspeed && (status & P_PED) && !(status & (15u << 5));
+    if (!ready && !reset_port(x, port, P_PR, P_PRC) &&
+        (!(superspeed || port >= 2) || !reset_port(x, port, P_WPR, P_WRC))) return 0;
+    portsc_write(x, port, PORTSC_CHANGE);
+    while (xhci_poll(x, &event)) defer(x, &event);
+    if (!(xhci_portsc(x, port) & P_PED)) return 0;
+    if (!ready) xhci_delay_us(50 * 1000);
+    return 1;
 }
 
 /* Input contexts are shifted by one: the input control context sits at 0, so

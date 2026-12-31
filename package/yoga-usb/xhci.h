@@ -87,6 +87,12 @@ int xhci_poll(struct xhci *x, struct xhci_event *event);
 uint32_t xhci_wait_port(struct xhci *x, uint32_t timeout_ms);
 uint32_t xhci_portsc(struct xhci *x, uint32_t port);
 
+/* A second device needs the same port work without disturbing the port that is
+ * already addressed: xhci_wait_port picks the first connected port, these take
+ * the caller's choice. 1 = connected / reset and enabled, 0 = not. */
+int xhci_port_connected(struct xhci *x, uint32_t port);
+int xhci_reset_port(struct xhci *x, uint32_t port);
+
 /* Enable a slot, build the contexts, and address the device on `port`. */
 int xhci_address_device(struct xhci *x, struct xhci_device *d, uint32_t port);
 int xhci_configure_endpoints(struct xhci *x, struct xhci_device *d,

@@ -13,6 +13,8 @@ extern "C" void yoga_bootlog_start(void);
 extern "C" void yoga_display_report(void) __attribute__((weak));
 extern "C" void yoga_gpu_power_report(void);
 extern "C" void yoga_gpu_cx_probe(void);
+// YogaUsbHid.cpp: M1 descriptor probe. Absent from host tests, which then skip it.
+extern "C" int yoga_usb_hid_probe(struct xhci *, uint32_t) __attribute__((weak));
 
 namespace {
 constexpr IOPhysicalAddress kRightXhciBase = 0x0a000000;
@@ -53,6 +55,20 @@ bool claimNormalBus()
 void releaseBus()
 {
     __atomic_store_n(&busy, false, __ATOMIC_RELEASE);
+}
+
+// M1 USB HID probe, driven by the sampler thread. It takes the same lock and
+// bus flag as the root disk, so enumeration can never overlap a BOT transfer;
+// a pass that cannot get the bus is simply skipped.
+void probeHid()
+{
+    if (!storageReady || !yoga_usb_hid_probe) return;
+    if (!IOLockTryLock(ioLock)) return;
+    if (claimBus()) {
+        yoga_usb_hid_probe(&storage.controller, storage.device.port);
+        releaseBus();
+    }
+    IOLockUnlock(ioLock);
 }
 }
 
@@ -479,6 +495,10 @@ void yogaSampleReport()
         yoga_gpu_cx_probe();
     }
     yogaSampleProgress(current, 2);
+    // M1: after the GPU bring-up report, describe a second device on this
+    // controller. It logs descriptors only, one port per pass, and a failed
+    // port is never retried.
+    if (current >= 3 && !yogaCriticalPending()) probeHid();
     if ((reports >= 30 || reports % 10 == 0) && yoga_display_report)
         yoga_display_report();
     yogaSampleProgress(current, 3);
