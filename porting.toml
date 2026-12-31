@@ -158,7 +158,8 @@ procedure = [
 findings = [
     "Synced package/yoga-usb/YogaAdrenoRuntime.cpp from ccmd16/UniXNU-yoga-slim7x 2ad5ffd9a88fc9cc5e6eb3a124ef29a65edeb5f5 (GPU IRQ and diagnostics only): the USB storage, root, data overlay and data journal sources are untouched, as in the Yoga record for c09c433.",
     "Linux runs the same NVMe (pcie6a) and USB stack from first boot on this board, so the UniXNU USB storage path inherited from Yoga has a good chance to work unchanged.",
-    "The field notes report USB-C PD charging at 29-32 W on both ports, so an externally powered USB root disk is not required."
+    "The field notes report USB-C PD charging at 29-32 W on both ports, so an externally powered USB root disk is not required.",
+    "M1 USB HID bring-up probe (package/yoga-usb/YogaUsbHid.cpp): after the GPU bring-up report the inherited right-side xHCI controller resets at most one non-root port per pass, addresses a second device with its own slot and prints its device and configuration descriptors. Descriptor logging only: no SET_CONFIGURATION, no endpoint polling, no IOHID objects; the probe runs under the root disk ioLock/busy bus claim, skips the root port, and the xHCI base constant, boot arguments, manifest and root disk slot are unchanged.",
 ]
 completion = [
     "macOS base system boots from the external USB root with APFS volumes mounted read-only as designed."
@@ -192,7 +193,8 @@ findings = [
     "Stage B first boot on a Latitude 7455 (2026-12-23, CI bundle of dc3acb43c27f25022a681c5d2a21a01e3b1db4f2): every WindowServer instance opened AGXAccelerator (type=16711 result=0), ran with marks=0 and no swap, and aborted with status 0x6 reason 2:6 after 30.4 to 30.7 s, 19 times in 3773 s (panic=0). This repository was imported from ccmd16/UniXNU-yoga-slim7x at 7ede8b40295352511210f9b58696c49cd089a141, the state whose WindowServer SIGABRT loop that repository fixed in c09c433, 1d21b6e, 9a9a007 and 9a5a6e7: NativeAdrenoMetalV2 answered newTextureWithDescriptor:iosurface:plane: with nil for XR10 pixel formats (iosurface_unsupported_fmt_or_dims mtlFmt=550). The plugin of that bundle (kernel.macho.gpuaddon, NativeAdrenoMetal sha256 79994ff582b330169d7640971426e28a40e6b78b1da0af115910fb8751608746) still holds iosurface_unsupported_fmt_or_dims and lacks iosurface_xr10_compat.",
     "Synced package/yoga-usb/YogaAdrenoRuntime.cpp and tools/build-yoga-gpu-addon-ci.py from ccmd16/UniXNU-yoga-slim7x 2ad5ffd9a88fc9cc5e6eb3a124ef29a65edeb5f5: X1E SPI 300 IRQ, X1-85 pm4-a740 emitter fast paths, method and nmv2-err diagnostics, BGR10A2 and XR10 capabilities withheld, XR10 formats 550..555 mapped. The NativeMetal pin (aaaa1f9b3eea57bfb38d30433fcd37c8b524a5e9) and the CI source pins are the same in both repositories. Hardware: NOT RUN with this change on Latitude 7455; the WindowServer crash reports of the first boot were not recovered because no data journal was enabled.",
     "The GPU registers, SPIs, SIDs and the gen70500 firmware are identical to the Yoga Slim 7x because it is the same X1-85 core; only the ZAP shader blob is board-specific and Dell needs its own driver-store copy.",
-    "The iris video firmware qcvss8380.mbn on this board is also Dell-branded (dell/latitude-7455/) per the thena DTSI firmware-name properties."
+    "The iris video firmware qcvss8380.mbn on this board is also Dell-branded (dell/latitude-7455/) per the thena DTSI firmware-name properties.",
+    "M1 USB HID probe is called from yogaSampleReport() in package/yoga-usb/YogaUsbTransport.cpp (current >= 3, !yogaCriticalPending()) under the storage ioLock/busy claim; it is a weak symbol so host tests skip it, prints descriptors only, and leaves the GPU bring-up, Adreno runtime and xHCI base constant unchanged.",
 ]
 completion = [
     "Metal plugin loads with hardware acceleration on hardware."
@@ -339,7 +341,8 @@ procedure = [
     "Once hardware boots, add battery reporting and evaluate the APSS watchdog arming behavior observed during EL2 handoff."
 ]
 findings = [
-    "Linux on this board reports working deep suspend with Wi-Fi resume on the Concept kernel, evidence the pmic-glink path is functional; nothing is inherited for macOS yet."
+    "Linux on this board reports working deep suspend with Wi-Fi resume on the Concept kernel, evidence the pmic-glink path is functional; nothing is inherited for macOS yet.",
+    "The M1 USB HID probe added to YogaUsbTransport.cpp runs from the sampler thread under the storage bus claim, at most one non-root port per boot; the sampler cadence and power telemetry are unchanged.",
 ]
 completion = [
     "Battery percentage visible and stable in macOS."
@@ -402,7 +405,8 @@ findings = [
     "The GPU addon is optional at packaging time: pack-stage1-esp.py receives --gpu-addon and the owner TrustCache only when the addon step succeeded, otherwise it packs the baseline TrustCache (no owner module) and the ESP stays deployable without Adreno acceleration.",
     "CI cache key bumped to v2 in stage1-kernel.yml; the build compiles from scratch once and re-saves a consistent object tree. Keep the v1 cache untouched as a fallback if v2 ever regresses.",
     "CI fix: stage1-kernel.yml now matches the upstream yoga workflow closure check verbatim; confirmed against ccmd16 baseline run 49357589201 logs.",
-    "The packer, deploy script and log reader are inherited from the Yoga baseline with only the DTS path, DTB name and artifact names changed."
+    "The packer, deploy script and log reader are inherited from the Yoga baseline with only the DTS path, DTB name and artifact names changed.",
+    "scripts/build-yoga-usb-storage.py now also compiles package/yoga-usb/YogaUsbHid.cpp into the kernel image (sources list only; pack-stage1-esp.py, the artifact layout and manifest.json are unchanged).",
 ]
 completion = [
     "CI produces a sha-verified ESP zip on every push to main."
