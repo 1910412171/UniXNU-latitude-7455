@@ -126,7 +126,8 @@ findings = [
     "Synced scripts/build-yoga-display.py from ccmd16/UniXNU-yoga-slim7x 2ad5ffd9a88fc9cc5e6eb3a124ef29a65edeb5f5 (08ca574 and ff7aa8e): NativeLegacyDisplay accepts 2-plane b3a8 XR10 swaps, derives the plane-0 stride and converts plane 0 to BGRA8888 for the GOP scanout. On the Yoga baseline this kept WindowServer alive and submitting swaps. The patch targets match GopFramebuffer 632d260efe314b07a481d260367b4d4984a2c4b2, which this repository pins too. Hardware: NOT RUN on Latitude 7455 (panel 2560x1600 against 2944x1840 on the Yoga).",
     "On Linux the dp_aux_backlight device exists with max_brightness 0 (brightness broken, LP #2159387 family); Stage 1 does not attempt backlight control, and GopFramebuffer scanout does not depend on it.",
     "The thena DTSI drives the panel with enable-gpios tlmm 74 and vreg_edp_3p3, where the fixed regulator has regulator-boot-on but not regulator-always-on; keep this difference in mind when display mode-set work starts.",
-    "The Dell GOP resolution (2560x1600) differs from the Yoga panel (2944x1840); all GopFramebuffer behavior is resolution-independent per the baseline."
+    "The Dell GOP resolution (2560x1600) differs from the Yoga panel (2944x1840); all GopFramebuffer behavior is resolution-independent per the baseline.",
+    "package/yoga-usb/YogaDisplay.cpp now calls yoga_i2c_probe() as the last statement of native_legacy_display_late_probe(), directly after yoga_ethernet_probe(); the GOP mapping, panel timing, swap conversion and every other display step are unchanged, and the probe itself only reads i2c0 (see the storage and input areas). Hardware: NOT RUN."
 ]
 completion = [
     "vc-text=1 console visible and legible on the internal panel at the first boot."
@@ -160,6 +161,7 @@ findings = [
     "Linux runs the same NVMe (pcie6a) and USB stack from first boot on this board, so the UniXNU USB storage path inherited from Yoga has a good chance to work unchanged.",
     "The field notes report USB-C PD charging at 29-32 W on both ports, so an externally powered USB root disk is not required.",
     "M1 USB HID bring-up probe (package/yoga-usb/YogaUsbHid.cpp): after the GPU bring-up report the inherited right-side xHCI controller resets at most one non-root port per pass, addresses a second device with its own slot and prints its device and configuration descriptors. Descriptor logging only: no SET_CONFIGURATION, no endpoint polling, no IOHID objects; the probe runs under the root disk ioLock/busy bus claim, skips the root port, and the xHCI base constant, boot arguments, manifest and root disk slot are unchanged.",
+    "I2C-HID step I0 (package/yoga-usb/YogaI2cProbe.cpp): a one-shot read-only probe called once from native_legacy_display_late_probe() maps the i2c0 GENI SE (0x00b80000) and QUPv3 wrapper 0 (0x00bc0000), muxes gpio0/gpio1 to qup0_se0, initialises the engine in FIFO mode with no DMA and no interrupt routing, then polls 30 bytes at touchpad 0x2c register 0x20. It touches neither xhci.c, usb_msc.c, YogaUsbHid.cpp nor YogaUsbTransport.cpp, so the USB root path is unchanged. Hardware: NOT RUN.",
 ]
 completion = [
     "macOS base system boots from the external USB root with APFS volumes mounted read-only as designed."
@@ -242,7 +244,7 @@ evidence = []
 id = "input"
 status = "planned"
 components = []
-paths = ["package/*Input*"]
+paths = ["package/*Input*", "package/yoga-usb/YogaI2c*.cpp"]
 inputs = [
     "HID-over-I2C keyboard at i2c0 0x5 (descriptor register 0x20) and touchpad at i2c0 0x2c (descriptor register 0x20); touchscreen at i2c8 physical address 0x34, VID:PID 1FD2:B011."
 ]
@@ -254,7 +256,8 @@ procedure = [
 ]
 findings = [
     "Notable board difference: the Yoga input devices use descriptor register 0x1 at addresses 0x15/0x3a/0x2c, while the thena keyboard/touchpad sit at 0x5/0x2c with descriptor register 0x20; only the touchpad address 0x2c coincides.",
-    "The touchscreen reports at 0x34 with a zero-based descriptor register on this board (LP #2171354), a different controller than the Yoga Goodix 27C6:0123; treat the DT entry in thena as wrong until probed."
+    "The touchscreen reports at 0x34 with a zero-based descriptor register on this board (LP #2171354), a different controller than the Yoga Goodix 27C6:0123; treat the DT entry in thena as wrong until probed.",
+    "I0 done: package/yoga-usb/YogaI2cProbe.cpp is a one-shot read-only GENI I2C probe of i2c0 (SE 0x00b80000, wrapper 0x00bc0000, gpio0/gpio1 muxed to qup0_se0). The keyboard at 0x5 and the touchpad at 0x2c share that bus and the same descriptor register 0x20, so one probe covers both, but this step only reads and prints the touchpad's 30-byte HID descriptor (length version, report descriptor register, input register, max input length, command register). No report descriptor read, no SET_POWER, no interrupt, no IOHIDDevice: input events are out of scope. Hardware: NOT RUN."
 ]
 completion = [
     "Built-in keyboard and touchpad usable in macOS."
@@ -263,7 +266,7 @@ limits = [
     "Hardware: NOT RUN. Stage 1 targets console output only."
 ]
 next_action = [
-    "Collect the report descriptors for keyboard@5 and touchpad@2c from a Linux dump to prepare the first input patch."
+    "I1: read the report descriptor through the register printed by the I0 probe and issue SET_POWER/SET_REPORT to touchpad@2c, then repeat for keyboard@5."
 ]
 evidence = []
 
@@ -408,6 +411,7 @@ findings = [
     "CI fix: stage1-kernel.yml now matches the upstream yoga workflow closure check verbatim; confirmed against ccmd16 baseline run 49357589201 logs.",
     "The packer, deploy script and log reader are inherited from the Yoga baseline with only the DTS path, DTB name and artifact names changed.",
     "scripts/build-yoga-usb-storage.py now also compiles package/yoga-usb/YogaUsbHid.cpp into the kernel image (sources list only; pack-stage1-esp.py, the artifact layout and manifest.json are unchanged).",
+    "scripts/build-yoga-usb-storage.py now also compiles package/yoga-usb/YogaI2cProbe.cpp into the kernel image (sources list only; pack-stage1-esp.py, the artifact layout and manifest.json are unchanged).",
 ]
 completion = [
     "CI produces a sha-verified ESP zip on every push to main."

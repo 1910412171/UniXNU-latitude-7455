@@ -38,6 +38,7 @@ extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern volatile int native_iogpu_load_status;
 extern void yoga_software_aes_probe(void);
 extern void yoga_ethernet_probe(void);
+extern "C" void yoga_i2c_probe(void);
 void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 IOService *native_legacy_display_allocate(void);
 
@@ -133,6 +134,8 @@ void native_legacy_display_late_probe(void) {
     // Unblock AppleImage4 (/defaults expert lock) and IOTimeSyncFamily/clocksyncd (WindowServer).
     yoga_software_aes_probe();
     yoga_ethernet_probe();
+    // I0: one read-only i2c0 probe for the touchpad HID descriptor.
+    yoga_i2c_probe();
 }
 
 bool native_legacy_gop_mapping_observed(IOService *, IOMemoryMap *map, uint32_t w, uint32_t h) {
