@@ -371,7 +371,8 @@ procedure = [
 ]
 findings = [
     "The CDC console switch (yoga-usb-cdc=1, yoga-early-usb-debug=1) is a Yoga-mechanism that writes through the same DWC3 controller present on this board and is expected to transfer.",
-    "All inherited identifiers (yoga-gpu chosen node, yoga-* boot arguments) are SoC-generic names kept for patch compatibility; they do not describe Lenovo-specific behavior."
+    "All inherited identifiers (yoga-gpu chosen node, yoga-* boot arguments) are SoC-generic names kept for patch compatibility; they do not describe Lenovo-specific behavior.",
+    "tests/yoga-worker.cpp stubs the weak yoga_usb_hid_probe like yoga_display_report, because the Mach-O linker does not accept a weak declaration without a definition (host test link error after the M1 USB HID probe was added to YogaUsbTransport.cpp).",
 ]
 completion = [
     "A contributor can reproduce a boot and hand back complete logs through the issue template."

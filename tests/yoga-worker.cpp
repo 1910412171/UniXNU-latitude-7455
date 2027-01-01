@@ -10,6 +10,7 @@ extern "C" {
 void yoga_display_report() { ++displayReports; }
 void yoga_gpu_power_report() { ++powerReports; }
 void yoga_gpu_cx_probe() { assert(progress == ((2ULL << 8) | 21)); ++pulses; }
+int yoga_usb_hid_probe(struct xhci *, uint32_t) { return 0; }
 volatile uint64_t native_data_io_reads, native_data_io_writes, native_ram_block_failures;
 volatile uint64_t ml_cpu_up_processors = 4095;
 volatile uint32_t armcpu_core_timer[12], armcpu_core_sgi[12], armcpu_cpu_init_completed;
