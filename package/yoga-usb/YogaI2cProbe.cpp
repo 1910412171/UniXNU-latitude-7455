@@ -12,6 +12,8 @@
 // (GeniSpi.h) so the two can be read side by side.
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
+#include <kern/thread.h>
+#include <string.h>
 
 namespace {
 // ---- board addresses (Linux x1-dell-thena.dtsi / hamoa.dtsi) ----
@@ -151,6 +153,10 @@ constexpr uint32_t kRowBytes = 16;
 constexpr uint32_t kKeyboardAddr = 0x5;    // keyboard@5, hid-descr-addr = 0x20
 constexpr uint32_t kKeyboardDescReg = 0x20;
 constexpr uint8_t kSetPowerOpcode = 0x08;  // HID SET_POWER, payload {0x00, 0x08}
+constexpr uint32_t kLastBody = 16;         // last input report body we remember
+constexpr unsigned kPollMs = 15;           // keyboard polling interval
+constexpr unsigned kWindowTicks = 2000;    // ~30 s statistics window
+constexpr uint32_t kWindowLines = 60;      // change lines per window
 
 struct Region {
     IOMemoryMap *mapping;
@@ -675,6 +681,119 @@ void stagePowerAndInput()
     readInput(kKeyboardAddr, gKeyboard, "kbd input");
 }
 
+// ---- I2: the keyboard polling thread ----
+
+// One input report body, already stripped of its two length bytes. ID 1 is the
+// boot keyboard (modifier bitmap plus six USB HID usage page 0x07 key codes),
+// ID 2 the consumer control flags (mute/volume/play/brightness).
+void logReport(uint8_t id, const uint8_t *body, uint32_t len)
+{
+    if (id == 1 && len >= 9) {
+        IOLog("Yoga Kbd: report id=1 mods=%02x keys=%02x %02x %02x %02x %02x %02x\n",
+              static_cast<unsigned>(body[1]), static_cast<unsigned>(body[3]),
+              static_cast<unsigned>(body[4]), static_cast<unsigned>(body[5]),
+              static_cast<unsigned>(body[6]), static_cast<unsigned>(body[7]),
+              static_cast<unsigned>(body[8]));
+    } else if (id == 2 && len >= 3) {
+        const uint32_t flags = body[1] | (static_cast<uint32_t>(body[2]) << 8);
+        IOLog("Yoga Kbd: report id=2 flags=%04x\n", flags);
+    } else {
+        static const char digits[] = "0123456789abcdef";
+        char text[12 * 3];
+        const uint32_t shown = len < 12 ? len : 12;
+        unsigned used = 0;
+        for (uint32_t i = 0; i < shown; ++i) {
+            if (i) text[used++] = ' ';
+            text[used++] = digits[body[i] >> 4];
+            text[used++] = digits[body[i] & 15u];
+        }
+        text[used] = '\0';
+        IOLog("Yoga Kbd: report id=%u len=%u data=%s\n", static_cast<unsigned>(id), len, text);
+    }
+}
+
+// Never returns: one bare read of the input register every 15 ms, decoded only
+// when the report body changes. Idle reads answer plen=0 and log nothing, and a
+// failed read backs off instead of touching the bus again right away.
+void keyboardWorker(void *, wait_result_t)
+{
+    const uint32_t length = static_cast<uint32_t>(gKeyboard.maxIn);
+    uint64_t polls = 0, reports = 0, changes = 0, errors = 0, ticks = 0;
+    uint32_t logged = 0, suppressed = 0;
+    uint8_t lastBody[kLastBody] = {0};
+    uint32_t lastLen = 0;
+    uint8_t lastId = 0;
+    for (;;) {
+        IOSleep(kPollMs);
+        ++ticks;
+        uint32_t got = 0;
+        uint32_t lastIrq = 0;
+        const bool done = i2cRead(kKeyboardAddr, gInputBuf, length, &got, &lastIrq);
+        if (!done || got < length) {
+            ++errors;
+            if (errors <= 5 || (errors % 200) == 0) {
+                IOLog("Yoga Kbd: poll error=%llu done=%u got=%u m_irq=%08x\n",
+                      static_cast<unsigned long long>(errors), done ? 1u : 0u, got, lastIrq);
+            }
+            IOSleep(50);
+            continue;
+        }
+        ++polls;
+        const uint32_t plen = gInputBuf[0] | (static_cast<uint32_t>(gInputBuf[1]) << 8);
+        if (!plen) {
+            // Idle: nothing to report.
+        } else if (plen < 3 || plen > length) {
+            if (errors == 0 || (polls % 200) == 0) IOLog("Yoga Kbd: odd plen=%u\n", plen);
+        } else {
+            ++reports;
+            const uint8_t *body = gInputBuf + 2;
+            const uint32_t bodyLen = plen - 2;
+            const uint8_t id = body[0];
+            bool same = (id == lastId) && (bodyLen == lastLen) && (bodyLen <= kLastBody);
+            if (same) same = memcmp(body, lastBody, bodyLen) == 0;
+            if (!same) {
+                ++changes;
+                const uint32_t keep = bodyLen <= kLastBody ? bodyLen : kLastBody;
+                memcpy(lastBody, body, keep);
+                lastLen = bodyLen;
+                lastId = id;
+                if (logged < kWindowLines) {
+                    ++logged;
+                    logReport(id, body, bodyLen);
+                } else {
+                    ++suppressed;
+                }
+            }
+        }
+        if ((ticks % kWindowTicks) == 0) {
+            IOLog("Yoga Kbd: poll ticks=%llu polls=%llu reports=%llu changes=%llu errors=%llu "
+                  "suppressed=%u\n",
+                  static_cast<unsigned long long>(ticks), static_cast<unsigned long long>(polls),
+                  static_cast<unsigned long long>(reports),
+                  static_cast<unsigned long long>(changes),
+                  static_cast<unsigned long long>(errors), suppressed);
+            logged = 0;
+            suppressed = 0;
+        }
+    }
+}
+
+// Starts the polling thread. True means the register mappings must stay alive.
+bool startKeyboardWorker()
+{
+    if (!gKeyboard.valid || gKeyboard.maxIn < 3 ||
+        static_cast<uint32_t>(gKeyboard.maxIn) > kMaxInput) return false;
+    thread_t thread = nullptr;
+    if (kernel_thread_start(keyboardWorker, nullptr, &thread) != KERN_SUCCESS) {
+        IOLog("Yoga Kbd: poll thread failed\n");
+        return false;
+    }
+    thread_deallocate(thread);
+    IOLog("Yoga Kbd: poll started max_in=%u interval_ms=%u\n",
+          static_cast<uint32_t>(gKeyboard.maxIn), kPollMs);
+    return true;
+}
+
 // Stage E: register address 0x20 (little endian), then 30 descriptor bytes.
 bool stageTransfer()
 {
@@ -726,6 +845,7 @@ bool runProbe()
     IOLog("Yoga I2C: map se=%u wrap=%u tlmm=%u\n", seMapped ? 1u : 0u, wrapMapped ? 1u : 0u,
           tlmmMapped ? 1u : 0u);
     bool completed = false;
+    bool keep = false;  // the polling thread keeps using the SE, so no drop()
     if (!seMapped || !wrapMapped || !tlmmMapped) {
         IOLog("Yoga I2C: map-missing se=%u wrap=%u tlmm=%u\n", seMapped ? 1u : 0u,
               wrapMapped ? 1u : 0u, tlmmMapped ? 1u : 0u);
@@ -735,11 +855,14 @@ bool runProbe()
             stageKeyboardDescriptor();  // T2 front: keyboard descriptor at 0x5
             stageReportDescriptors();   // T1 + T2 back: both report descriptors
             stagePowerAndInput();       // T3 + T4: SET_POWER(ON) and one input report
+            keep = startKeyboardWorker();
         }
     }
-    drop(se);
-    drop(wrap);
-    drop(tlmm);
+    if (!keep) {
+        drop(se);
+        drop(wrap);
+        drop(tlmm);
+    }
     return completed;
 }
 }
