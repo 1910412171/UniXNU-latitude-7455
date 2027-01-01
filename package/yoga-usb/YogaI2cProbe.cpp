@@ -144,6 +144,14 @@ constexpr uint32_t kPinValue = 0x2007u;  // mux 1 = qup0_se0, pull up, 2.2k, 2 m
 constexpr unsigned kPollLimit = 30000;
 constexpr unsigned kRecoverLimit = 10000;
 
+// ---- I1: report descriptors, input reports and the second device ----
+constexpr uint32_t kMaxReportDesc = 1024;
+constexpr uint32_t kMaxInput = 64;
+constexpr uint32_t kRowBytes = 16;
+constexpr uint32_t kKeyboardAddr = 0x5;    // keyboard@5, hid-descr-addr = 0x20
+constexpr uint32_t kKeyboardDescReg = 0x20;
+constexpr uint8_t kSetPowerOpcode = 0x08;  // HID SET_POWER, payload {0x00, 0x08}
+
 struct Region {
     IOMemoryMap *mapping;
     volatile uint32_t *registers;
@@ -154,6 +162,19 @@ Region wrap = {nullptr, nullptr};
 Region tlmm = {nullptr, nullptr};
 unsigned txDepth;      // TX FIFO depth in 32-bit words
 uint32_t sclCounters;  // snapshot from the identity stage
+
+// I2C-HID descriptor fields, little endian at offsets 0/2/4/6/8/10/12/14/16/18/20/22/24.
+struct HidDesc {
+    uint16_t len, bcd, reportLen, reportReg, inputReg, maxIn;
+    uint16_t outReg, maxOut, cmdReg, dataReg, vid, pid, ver;
+    bool valid;
+};
+
+HidDesc gTouchpad;  // filled by the I0 tail (stageTransfer)
+HidDesc gKeyboard;  // filled by stageKeyboardDescriptor
+// Both report descriptors and the input report live here, never on the stack.
+uint8_t gReportDesc[kMaxReportDesc];
+uint8_t gInputBuf[kMaxInput];
 
 bool acquire(Region &region, uint64_t base, uint32_t size)
 {
@@ -446,6 +467,214 @@ void printDescriptor(const uint8_t *bytes, uint32_t count)
     IOLog("Yoga I2C: desc[0..%u]=%s\n", count - 1, text);
 }
 
+// ---- I1 helpers: register framing, hex rows, descriptor parsing ----
+
+// One write carrying the 2-byte little-endian register address plus an optional
+// payload. The register and the payload must never be split into two transfers.
+bool writeRegister(uint32_t address, uint16_t reg, const uint8_t *payload, uint32_t payloadBytes,
+                   uint32_t *lastIrq)
+{
+    uint8_t frame[2 + 8];
+    if (payloadBytes > 8) return false;
+    frame[0] = static_cast<uint8_t>(reg & 0xffu);
+    frame[1] = static_cast<uint8_t>((reg >> 8) & 0xffu);
+    for (uint32_t i = 0; i < payloadBytes; ++i) frame[2 + i] = payload[i];
+    return i2cWrite(address, frame, 2 + payloadBytes, lastIrq);
+}
+
+// Register address first, then the read it selects: the I0 transaction shape.
+bool readRegister(uint32_t address, uint16_t reg, uint8_t *buffer, uint32_t length,
+                  uint32_t *got, uint32_t *lastIrq)
+{
+    if (!writeRegister(address, reg, nullptr, 0, lastIrq)) {
+        recover(*lastIrq);
+        return false;
+    }
+    return i2cRead(address, buffer, length, got, lastIrq);
+}
+
+// 16 bytes per line: `tag[0000]=05 01 09 02 ...`, lowercase, no trailing space.
+void dumpRows(const char *tag, const uint8_t *bytes, uint32_t count)
+{
+    static const char digits[] = "0123456789abcdef";
+    char row[kRowBytes * 3];
+    for (uint32_t at = 0; at < count; at += kRowBytes) {
+        const uint32_t span = (count - at < kRowBytes) ? count - at : kRowBytes;
+        unsigned used = 0;
+        for (uint32_t i = 0; i < span; ++i) {
+            if (i) row[used++] = ' ';
+            row[used++] = digits[bytes[at + i] >> 4];
+            row[used++] = digits[bytes[at + i] & 15u];
+        }
+        row[used] = '\0';
+        IOLog("Yoga I2C: %s[%04x]=%s\n", tag, at, row);
+    }
+}
+
+// 30-byte HID descriptor: length, version, report descriptor register and the
+// input/output/command/data registers, then the vendor, product and version ids.
+bool parseHidDesc(const uint8_t *bytes, uint32_t got, HidDesc *out)
+{
+    out->valid = false;
+    if (!bytes || got < kDescriptorBytes) return false;
+    const uint32_t length = bytes[0] | (static_cast<uint32_t>(bytes[1]) << 8);
+    if (length != kDescriptorBytes) return false;
+    const auto field = [bytes](unsigned at) {
+        return static_cast<uint16_t>(bytes[at] | (static_cast<uint32_t>(bytes[at + 1]) << 8));
+    };
+    out->len = static_cast<uint16_t>(length);
+    out->bcd = field(2);
+    out->reportLen = field(4);
+    out->reportReg = field(6);
+    out->inputReg = field(8);
+    out->maxIn = field(10);
+    out->outReg = field(12);
+    out->maxOut = field(14);
+    out->cmdReg = field(16);
+    out->dataReg = field(18);
+    out->vid = field(20);
+    out->pid = field(22);
+    out->ver = field(24);
+    out->valid = true;
+    return true;
+}
+
+// T2 front: keyboard HID descriptor at 0x5 register 0x20. Failure here must not
+// affect the touchpad steps, so this stage only reports.
+void stageKeyboardDescriptor()
+{
+    uint8_t descriptor[kDescriptorBytes] = {0};
+    const uint8_t request[2] = {static_cast<uint8_t>(kKeyboardDescReg & 0xffu),
+                                static_cast<uint8_t>((kKeyboardDescReg >> 8) & 0xffu)};
+    uint32_t lastIrq = 0;
+    const bool wrote = i2cWrite(kKeyboardAddr, request, 2, &lastIrq);
+    IOLog("Yoga I2C: kbd write addr=%x reg=%#x len=2 done=%u m_irq=%08x\n", kKeyboardAddr,
+          kKeyboardDescReg, wrote ? 1u : 0u, lastIrq);
+    if (!wrote) {
+        recover(lastIrq);
+        return;
+    }
+    uint32_t got = 0;
+    lastIrq = 0;
+    const bool read = i2cRead(kKeyboardAddr, descriptor, kDescriptorBytes, &got, &lastIrq);
+    IOLog("Yoga I2C: kbd read  addr=%x len=%u got=%u done=%u m_irq=%08x\n", kKeyboardAddr,
+          kDescriptorBytes, got, read ? 1u : 0u, lastIrq);
+    if (!read) recover(lastIrq);
+    if (!parseHidDesc(descriptor, got, &gKeyboard)) {
+        IOLog("Yoga I2C: skip kbd-hid len=%u\n", got);
+        return;
+    }
+    IOLog("Yoga I2C: kbd hid len=%u bcd=%04x report_len=%u report_reg=%#x input_reg=%#x "
+          "max_in=%u out_reg=%#x max_out=%u cmd_reg=%#x data_reg=%#x vid=%04x pid=%04x ver=%04x\n",
+          static_cast<uint32_t>(gKeyboard.len), static_cast<uint32_t>(gKeyboard.bcd),
+          static_cast<uint32_t>(gKeyboard.reportLen), static_cast<uint32_t>(gKeyboard.reportReg),
+          static_cast<uint32_t>(gKeyboard.inputReg), static_cast<uint32_t>(gKeyboard.maxIn),
+          static_cast<uint32_t>(gKeyboard.outReg), static_cast<uint32_t>(gKeyboard.maxOut),
+          static_cast<uint32_t>(gKeyboard.cmdReg), static_cast<uint32_t>(gKeyboard.dataReg),
+          static_cast<uint32_t>(gKeyboard.vid), static_cast<uint32_t>(gKeyboard.pid),
+          static_cast<uint32_t>(gKeyboard.ver));
+}
+
+// T1 and T2 back: the touchpad's report descriptor, then the keyboard's, whose
+// length and register come from the descriptor parsed above. gReportDesc is
+// reused, so each one is dumped before the next read starts.
+void stageReportDescriptors()
+{
+    if (gTouchpad.valid && gTouchpad.reportLen &&
+        static_cast<uint32_t>(gTouchpad.reportLen) <= kMaxReportDesc) {
+        uint32_t got = 0;
+        uint32_t lastIrq = 0;
+        const bool done = readRegister(kTouchpadAddr, gTouchpad.reportReg, gReportDesc,
+                                       gTouchpad.reportLen, &got, &lastIrq);
+        IOLog("Yoga I2C: rdesc len=%u got=%u done=%u m_irq=%08x\n",
+              static_cast<uint32_t>(gTouchpad.reportLen), got, done ? 1u : 0u, lastIrq);
+        if (got) dumpRows("rdesc", gReportDesc, got);
+    } else {
+        IOLog("Yoga I2C: skip rdesc len=%u\n", static_cast<uint32_t>(gTouchpad.reportLen));
+    }
+
+    if (gKeyboard.valid && gKeyboard.reportLen &&
+        static_cast<uint32_t>(gKeyboard.reportLen) <= kMaxReportDesc) {
+        uint32_t got = 0;
+        uint32_t lastIrq = 0;
+        const bool done = readRegister(kKeyboardAddr, gKeyboard.reportReg, gReportDesc,
+                                       gKeyboard.reportLen, &got, &lastIrq);
+        IOLog("Yoga I2C: kdesc len=%u got=%u done=%u m_irq=%08x\n",
+              static_cast<uint32_t>(gKeyboard.reportLen), got, done ? 1u : 0u, lastIrq);
+        if (got) dumpRows("kdesc", gReportDesc, got);
+    } else {
+        IOLog("Yoga I2C: skip kdesc len=%u\n", static_cast<uint32_t>(gKeyboard.reportLen));
+    }
+}
+
+// SET_POWER(ON): command register, payload {report id/type 0, opcode 0x08}, then
+// the 60 ms settle Linux uses. A NACK is retried exactly once.
+void powerOn(uint32_t address, const HidDesc &desc, const char *tag)
+{
+    if (!desc.valid || !desc.cmdReg) {
+        IOLog("Yoga I2C: skip %s len=%u\n", tag, static_cast<uint32_t>(desc.cmdReg));
+        return;
+    }
+    const uint8_t payload[2] = {0x00, kSetPowerOpcode};
+    const uint32_t payloadBytes = static_cast<uint32_t>(sizeof(payload));
+    const uint32_t frameBytes = 2 + payloadBytes;
+    uint32_t lastIrq = 0;
+    bool done = writeRegister(address, desc.cmdReg, payload, payloadBytes, &lastIrq);
+    IOLog("Yoga I2C: wreg addr=%x reg=%#x len=%u done=%u m_irq=%08x\n", address,
+          static_cast<uint32_t>(desc.cmdReg), frameBytes, done ? 1u : 0u, lastIrq);
+    bool retried = false;
+    if (!done && (lastIrq & GENI_M_GP_IRQ_1)) {
+        IODelay(1000);
+        lastIrq = 0;
+        done = writeRegister(address, desc.cmdReg, payload, payloadBytes, &lastIrq);
+        retried = true;
+    }
+    for (unsigned i = 0; i < 60; ++i) IODelay(1000);
+    IOLog("Yoga I2C: %s addr=%x state=0 done=%u m_irq=%08x%s\n", tag, address, done ? 1u : 0u,
+          lastIrq, retried ? " try=1" : "");
+}
+
+// One bare input read (no register prefix). The first two bytes are the little
+// endian length of what follows. A stalled or NACKed read is a normal outcome on
+// an idle device: report it, recover, never retry.
+void readInput(uint32_t address, const HidDesc &desc, const char *tag)
+{
+    if (!desc.valid || !desc.maxIn || static_cast<uint32_t>(desc.maxIn) > kMaxInput) {
+        IOLog("Yoga I2C: skip %s len=%u\n", tag, static_cast<uint32_t>(desc.maxIn));
+        return;
+    }
+    const uint32_t length = desc.maxIn;
+    uint32_t got = 0;
+    uint32_t lastIrq = 0;
+    const bool done = i2cRead(address, gInputBuf, length, &got, &lastIrq);
+    const uint32_t plen = got >= 2 ? (gInputBuf[0] | (static_cast<uint32_t>(gInputBuf[1]) << 8)) : 0;
+    uint32_t body = plen > 2 ? plen - 2 : 0;
+    if (body > 16) body = 16;
+    if (body > got) body = got;
+    if (got >= 2 && body > got - 2) body = got - 2;
+    static const char digits[] = "0123456789abcdef";
+    char text[16 * 3];
+    unsigned used = 0;
+    for (uint32_t i = 0; i < body; ++i) {
+        if (i) text[used++] = ' ';
+        text[used++] = digits[gInputBuf[2 + i] >> 4];
+        text[used++] = digits[gInputBuf[2 + i] & 15u];
+    }
+    text[used] = '\0';
+    IOLog("Yoga I2C: %s addr=%x len=%u got=%u done=%u m_irq=%08x plen=%u data=%s\n", tag, address,
+          length, got, done ? 1u : 0u, lastIrq, plen, text);
+    if (!done) recover(lastIrq);
+}
+
+// T3 and T4: power both devices, then read one input report from each.
+void stagePowerAndInput()
+{
+    powerOn(kTouchpadAddr, gTouchpad, "power");
+    readInput(kTouchpadAddr, gTouchpad, "input");
+    powerOn(kKeyboardAddr, gKeyboard, "kbd power");
+    readInput(kKeyboardAddr, gKeyboard, "kbd input");
+}
+
 // Stage E: register address 0x20 (little endian), then 30 descriptor bytes.
 bool stageTransfer()
 {
@@ -481,9 +710,11 @@ bool stageTransfer()
                (static_cast<uint32_t>(descriptor[at + 1]) << 8);
     };
     IOLog("Yoga I2C: hid len=%u bcd=%04x report_len=%u report_reg=%#x input_reg=%#x "
-          "max_in=%u out_reg=%#x max_out=%u cmd_reg=%#x\n",
+          "max_in=%u out_reg=%#x max_out=%u cmd_reg=%#x data_reg=%#x vid=%04x pid=%04x ver=%04x\n",
           hidLength, field(2), field(4), field(6), field(8), field(10), field(12),
-          field(14), field(16));
+          field(14), field(16), field(18), field(20), field(22), field(24));
+    // I1 keeps these fields for the report descriptor and power stages.
+    parseHidDesc(descriptor, got, &gTouchpad);
     return true;
 }
 
@@ -500,6 +731,11 @@ bool runProbe()
               wrapMapped ? 1u : 0u, tlmmMapped ? 1u : 0u);
     } else {
         completed = stageIdentity() && stagePins() && stageInit() && stageClock() && stageTransfer();
+        if (completed) {
+            stageKeyboardDescriptor();  // T2 front: keyboard descriptor at 0x5
+            stageReportDescriptors();   // T1 + T2 back: both report descriptors
+            stagePowerAndInput();       // T3 + T4: SET_POWER(ON) and one input report
+        }
     }
     drop(se);
     drop(wrap);
