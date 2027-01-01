@@ -22,7 +22,7 @@ constexpr uint32_t kSeSize = 0x4000;
 constexpr uint64_t kWrapBase = 0x00BC0000;  // qupv3_0 wrapper
 constexpr uint32_t kWrapSize = 0x2000;
 constexpr uint64_t kTlmmBase = 0x0F100000;  // gpio0/gpio1 pin control blocks
-constexpr uint32_t kTlmmSize = 0x4000;
+constexpr uint32_t kTlmmSize = 0x44000;     // up to gpio67: 67*0x1000 + 0x1000
 constexpr uint32_t kTouchpadAddr = 0x2c;    // touchpad@2c
 constexpr uint32_t kHidDescReg = 0x20;      // hid-descr-addr
 constexpr uint32_t kDescriptorBytes = 30;   // HID descriptor length (0x001e)
@@ -157,6 +157,8 @@ constexpr uint32_t kLastBody = 16;         // last input report body we remember
 constexpr unsigned kPollMs = 15;           // keyboard polling interval
 constexpr unsigned kWindowTicks = 2000;    // ~30 s statistics window
 constexpr uint32_t kWindowLines = 60;      // change lines per window
+constexpr uint32_t kIntGpio = 67;          // keyboard IRQ, level-low (thena dtsi)
+constexpr uint32_t kPadIntGpio = 3;        // touchpad IRQ, level-low, control
 
 struct Region {
     IOMemoryMap *mapping;
@@ -206,6 +208,10 @@ void seSet(uint32_t offset, uint32_t bits) { seWr(offset, seRd(offset) | bits); 
 
 uint32_t tlmmRd(uint32_t offset) { return tlmm.registers[offset / 4]; }
 void tlmmWr(uint32_t offset, uint32_t value) { tlmm.registers[offset / 4] = value; }
+
+// Read-only diagnostic (I2b): TLMM has a 0x1000 stride per gpio, the IN_OUT
+// register sits at +0x4 and bit 0 is the live input level. Never writes TLMM.
+uint32_t gpioLevel(uint32_t num) { return tlmmRd(num * 0x1000 + 0x4) & 1u; }
 
 // geni_se_init: stop every event source and drop the stale status bits.
 void irqClear()
@@ -719,6 +725,8 @@ void keyboardWorker(void *, wait_result_t)
 {
     const uint32_t length = static_cast<uint32_t>(gKeyboard.maxIn);
     uint64_t polls = 0, reports = 0, changes = 0, errors = 0, ticks = 0;
+    uint64_t kbdLowTicks = 0, padLowTicks = 0, kbdFalling = 0;
+    uint32_t lastKbdLevel = 1;
     uint32_t logged = 0, suppressed = 0;
     uint8_t lastBody[kLastBody] = {0};
     uint32_t lastLen = 0;
@@ -729,6 +737,13 @@ void keyboardWorker(void *, wait_result_t)
         uint32_t got = 0;
         uint32_t lastIrq = 0;
         const bool done = i2cRead(kKeyboardAddr, gInputBuf, length, &got, &lastIrq);
+        // I2b diagnostics: sample both interrupt pads on every tick, read only.
+        const uint32_t kbdLevel = gpioLevel(kIntGpio);
+        const uint32_t padLevel = gpioLevel(kPadIntGpio);
+        if (!kbdLevel) ++kbdLowTicks;
+        if (!padLevel) ++padLowTicks;
+        if (lastKbdLevel && !kbdLevel) ++kbdFalling;
+        lastKbdLevel = kbdLevel;
         if (!done || got < length) {
             ++errors;
             if (errors <= 5 || (errors % 200) == 0) {
@@ -766,14 +781,44 @@ void keyboardWorker(void *, wait_result_t)
             }
         }
         if ((ticks % kWindowTicks) == 0) {
+            // I2b: two register reads at the window edge, after the poll loop has
+            // already drained the bare input buffer for this tick.
+            {
+                uint32_t got = 0;
+                uint32_t lastIrq = 0;
+                const bool done = readRegister(kKeyboardAddr, gKeyboard.inputReg, gInputBuf,
+                                               length, &got, &lastIrq);
+                const uint32_t plen =
+                    got >= 2 ? (gInputBuf[0] | (static_cast<uint32_t>(gInputBuf[1]) << 8)) : 0;
+                IOLog("Yoga Kbd: regread in reg=%04x done=%u got=%u plen=%u m_irq=%08x\n",
+                      static_cast<unsigned>(gKeyboard.inputReg & 0xffffu), done ? 1u : 0u, got,
+                      plen, lastIrq);
+            }
+            {
+                uint32_t got = 0;
+                uint32_t lastIrq = 0;
+                const bool done = readRegister(kKeyboardAddr, gKeyboard.dataReg, gInputBuf,
+                                               length, &got, &lastIrq);
+                const uint32_t plen =
+                    got >= 2 ? (gInputBuf[0] | (static_cast<uint32_t>(gInputBuf[1]) << 8)) : 0;
+                IOLog("Yoga Kbd: regread data reg=%04x done=%u got=%u plen=%u m_irq=%08x\n",
+                      static_cast<unsigned>(gKeyboard.dataReg & 0xffffu), done ? 1u : 0u, got,
+                      plen, lastIrq);
+            }
             IOLog("Yoga Kbd: poll ticks=%llu polls=%llu reports=%llu changes=%llu errors=%llu "
-                  "suppressed=%u\n",
+                  "suppressed=%u gpio67 low=%llu fall=%llu pad low=%llu\n",
                   static_cast<unsigned long long>(ticks), static_cast<unsigned long long>(polls),
                   static_cast<unsigned long long>(reports),
                   static_cast<unsigned long long>(changes),
-                  static_cast<unsigned long long>(errors), suppressed);
+                  static_cast<unsigned long long>(errors), suppressed,
+                  static_cast<unsigned long long>(kbdLowTicks),
+                  static_cast<unsigned long long>(kbdFalling),
+                  static_cast<unsigned long long>(padLowTicks));
             logged = 0;
             suppressed = 0;
+            kbdLowTicks = 0;
+            padLowTicks = 0;
+            kbdFalling = 0;
         }
     }
 }
