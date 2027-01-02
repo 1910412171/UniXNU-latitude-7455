@@ -647,12 +647,40 @@ void powerOn(uint32_t address, const HidDesc &desc, const char *tag)
           lastIrq, retried ? " try=1" : "");
 }
 
+// SET_POWER(SLEEP) with report id 1, so the following SET_POWER(ON) and RESET
+// start from a defined state. Same skeleton as powerOn().
+void sleepDevice(uint32_t address, const HidDesc &desc, const char *tag)
+{
+    if (!desc.valid || !desc.cmdReg) {
+        IOLog("Yoga I2C: skip %s sleep\n", tag);
+        return;
+    }
+    const uint8_t payload[2] = {0x01, kSetPowerOpcode};
+    const uint32_t payloadBytes = static_cast<uint32_t>(sizeof(payload));
+    const uint32_t frameBytes = 2 + payloadBytes;
+    uint32_t lastIrq = 0;
+    bool done = writeRegister(address, desc.cmdReg, payload, payloadBytes, &lastIrq);
+    IOLog("Yoga I2C: wreg addr=%x reg=%#x len=%u done=%u m_irq=%08x\n", address,
+          static_cast<uint32_t>(desc.cmdReg), frameBytes, done ? 1u : 0u, lastIrq);
+    bool retried = false;
+    if (!done && (lastIrq & GENI_M_GP_IRQ_1)) {
+        IODelay(1000);
+        lastIrq = 0;
+        done = writeRegister(address, desc.cmdReg, payload, payloadBytes, &lastIrq);
+        retried = true;
+    }
+    for (unsigned i = 0; i < 60; ++i) IODelay(1000);
+    IOLog("Yoga I2C: %s sleep done=%u m_irq=%08x%s\n", tag, done ? 1u : 0u, lastIrq,
+          retried ? " try=1" : "");
+}
+
 // i2c-hid RESET: command register, payload {report id/type 0, opcode 0x01}.
 // Linux does this right after SET_POWER(ON) and before reading report
 // descriptors; without it devices stay in a state where they never buffer
 // input reports (and never raise the interrupt), which is exactly what the
-// I2b hardware run showed. Then wait ~100 ms like i2c_hid_reset does.
-void resetDevice(uint32_t address, const HidDesc &desc, const char *tag)
+// I2b hardware run showed. Then wait ~100 ms like i2c_hid_reset does, sampling
+// the interrupt pad every millisecond to see whether the device acknowledges.
+void resetDevice(uint32_t address, const HidDesc &desc, const char *tag, uint32_t gpioNum)
 {
     if (!desc.valid || !desc.cmdReg) {
         IOLog("Yoga I2C: skip %s reset\n", tag);
@@ -672,9 +700,13 @@ void resetDevice(uint32_t address, const HidDesc &desc, const char *tag)
         done = writeRegister(address, desc.cmdReg, payload, payloadBytes, &lastIrq);
         retried = true;
     }
-    for (unsigned i = 0; i < 100; ++i) IODelay(1000);  // 100 ms settle (Linux)
-    IOLog("Yoga I2C: %s reset done=%u m_irq=%08x%s\n", tag, done ? 1u : 0u, lastIrq,
-          retried ? " try=1" : "");
+    unsigned ackLow = 0;
+    for (unsigned i = 0; i < 100; ++i) {  // 100 ms settle (Linux)
+        if (!gpioLevel(gpioNum)) ++ackLow;
+        IODelay(1000);
+    }
+    IOLog("Yoga I2C: %s reset done=%u m_irq=%08x ack_low=%u/100%s\n", tag, done ? 1u : 0u, lastIrq,
+          ackLow, retried ? " try=1" : "");
 }
 
 // One bare input read (no register prefix). The first two bytes are the little
@@ -712,11 +744,14 @@ void readInput(uint32_t address, const HidDesc &desc, const char *tag)
 // T3 and T4: power both devices, then read one input report from each.
 void stagePowerAndInput()
 {
+    // sleep -> power on -> reset -> read, for both devices, so RESET lands on a
+    // state the device has already acknowledged twice.
+    sleepDevice(kTouchpadAddr, gTouchpad, "tp");
+    sleepDevice(kKeyboardAddr, gKeyboard, "kbd");
     powerOn(kTouchpadAddr, gTouchpad, "power");
     powerOn(kKeyboardAddr, gKeyboard, "kbd power");
-    // Linux probe order: SET_POWER(ON) both, then RESET both, then read.
-    resetDevice(kTouchpadAddr, gTouchpad, "tp");
-    resetDevice(kKeyboardAddr, gKeyboard, "kbd");
+    resetDevice(kTouchpadAddr, gTouchpad, "tp", kPadIntGpio);
+    resetDevice(kKeyboardAddr, gKeyboard, "kbd", kIntGpio);
     readInput(kTouchpadAddr, gTouchpad, "input");
     readInput(kKeyboardAddr, gKeyboard, "kbd input");
 }
@@ -768,9 +803,16 @@ void keyboardWorker(void *, wait_result_t)
     for (;;) {
         IOSleep(kPollMs);
         ++ticks;
+        if ((ticks % 400) == 0) {
+            IOLog("Yoga Kbd: alive ticks=%llu errors=%llu\n",
+                  static_cast<unsigned long long>(ticks), static_cast<unsigned long long>(errors));
+        }
         uint32_t got = 0;
         uint32_t lastIrq = 0;
-        const bool done = i2cRead(kKeyboardAddr, gInputBuf, length, &got, &lastIrq);
+        // I2d: the bare read never carried a report, so poll the input register
+        // explicitly. Same buffer, same two-byte length prefix as before.
+        const bool done =
+            readRegister(kKeyboardAddr, gKeyboard.inputReg, gInputBuf, length, &got, &lastIrq);
         // I2b diagnostics: sample both interrupt pads on every tick, read only.
         const uint32_t kbdLevel = gpioLevel(kIntGpio);
         const uint32_t padLevel = gpioLevel(kPadIntGpio);
