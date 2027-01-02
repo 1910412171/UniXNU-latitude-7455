@@ -311,6 +311,11 @@ bool stagePins()
     tlmmWr(kPin0Ctl, (pin0 & ~kPinMask) | kPinValue);
     tlmmWr(kPin1Ctl, (pin1 & ~kPinMask) | kPinValue);
     IOLog("Yoga I2C: pin0 new=%08x pin1 new=%08x\n", tlmmRd(kPin0Ctl), tlmmRd(kPin1Ctl));
+    // I2e self check: raw IN_OUT of both interrupt pads, bit0 is the live level.
+    // Printed once so a wrong pad address shows up as a nonsense value instead
+    // of a plausible-looking zero in the window counters.
+    IOLog("Yoga I2C: gpio raw67=%08x raw3=%08x\n", tlmmRd(kIntGpio * 0x1000 + 0x4),
+          tlmmRd(kPadIntGpio * 0x1000 + 0x4));
     return true;
 }
 
@@ -752,8 +757,13 @@ void stagePowerAndInput()
     powerOn(kKeyboardAddr, gKeyboard, "kbd power");
     resetDevice(kTouchpadAddr, gTouchpad, "tp", kPadIntGpio);
     resetDevice(kKeyboardAddr, gKeyboard, "kbd", kIntGpio);
+    // I2e: Linux finish_hwreset sends SET_POWER(ON) after RESET for QTEC; ELAN
+    // carries NO_WAKEUP_AFTER_RESET, so the touchpad is deliberately skipped.
+    powerOn(kKeyboardAddr, gKeyboard, "kbd wake");
     readInput(kTouchpadAddr, gTouchpad, "input");
     readInput(kKeyboardAddr, gKeyboard, "kbd input");
+    // I2e: QTEC quirk RE_POWER_ON, one more SET_POWER(ON) at the end.
+    powerOn(kKeyboardAddr, gKeyboard, "kbd repower");
 }
 
 // ---- I2: the keyboard polling thread ----
