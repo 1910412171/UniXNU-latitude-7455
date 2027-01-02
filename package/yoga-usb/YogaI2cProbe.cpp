@@ -153,6 +153,7 @@ constexpr uint32_t kRowBytes = 16;
 constexpr uint32_t kKeyboardAddr = 0x5;    // keyboard@5, hid-descr-addr = 0x20
 constexpr uint32_t kKeyboardDescReg = 0x20;
 constexpr uint8_t kSetPowerOpcode = 0x08;  // HID SET_POWER, payload {0x00, 0x08}
+constexpr uint8_t kResetOpcode = 0x01;     // HID RESET, payload {0x00, 0x01}
 constexpr uint32_t kLastBody = 16;         // last input report body we remember
 constexpr unsigned kPollMs = 15;           // keyboard polling interval
 constexpr unsigned kWindowTicks = 2000;    // ~30 s statistics window
@@ -646,6 +647,36 @@ void powerOn(uint32_t address, const HidDesc &desc, const char *tag)
           lastIrq, retried ? " try=1" : "");
 }
 
+// i2c-hid RESET: command register, payload {report id/type 0, opcode 0x01}.
+// Linux does this right after SET_POWER(ON) and before reading report
+// descriptors; without it devices stay in a state where they never buffer
+// input reports (and never raise the interrupt), which is exactly what the
+// I2b hardware run showed. Then wait ~100 ms like i2c_hid_reset does.
+void resetDevice(uint32_t address, const HidDesc &desc, const char *tag)
+{
+    if (!desc.valid || !desc.cmdReg) {
+        IOLog("Yoga I2C: skip %s reset\n", tag);
+        return;
+    }
+    const uint8_t payload[2] = {0x00, kResetOpcode};
+    const uint32_t payloadBytes = static_cast<uint32_t>(sizeof(payload));
+    const uint32_t frameBytes = 2 + payloadBytes;
+    uint32_t lastIrq = 0;
+    bool done = writeRegister(address, desc.cmdReg, payload, payloadBytes, &lastIrq);
+    IOLog("Yoga I2C: rcmd addr=%x reg=%#x len=%u done=%u m_irq=%08x\n", address,
+          static_cast<uint32_t>(desc.cmdReg), frameBytes, done ? 1u : 0u, lastIrq);
+    bool retried = false;
+    if (!done && (lastIrq & GENI_M_GP_IRQ_1)) {
+        IODelay(1000);
+        lastIrq = 0;
+        done = writeRegister(address, desc.cmdReg, payload, payloadBytes, &lastIrq);
+        retried = true;
+    }
+    for (unsigned i = 0; i < 100; ++i) IODelay(1000);  // 100 ms settle (Linux)
+    IOLog("Yoga I2C: %s reset done=%u m_irq=%08x%s\n", tag, done ? 1u : 0u, lastIrq,
+          retried ? " try=1" : "");
+}
+
 // One bare input read (no register prefix). The first two bytes are the little
 // endian length of what follows. A stalled or NACKed read is a normal outcome on
 // an idle device: report it, recover, never retry.
@@ -682,8 +713,11 @@ void readInput(uint32_t address, const HidDesc &desc, const char *tag)
 void stagePowerAndInput()
 {
     powerOn(kTouchpadAddr, gTouchpad, "power");
-    readInput(kTouchpadAddr, gTouchpad, "input");
     powerOn(kKeyboardAddr, gKeyboard, "kbd power");
+    // Linux probe order: SET_POWER(ON) both, then RESET both, then read.
+    resetDevice(kTouchpadAddr, gTouchpad, "tp");
+    resetDevice(kKeyboardAddr, gKeyboard, "kbd");
+    readInput(kTouchpadAddr, gTouchpad, "input");
     readInput(kKeyboardAddr, gKeyboard, "kbd input");
 }
 
@@ -790,9 +824,21 @@ void keyboardWorker(void *, wait_result_t)
                                                length, &got, &lastIrq);
                 const uint32_t plen =
                     got >= 2 ? (gInputBuf[0] | (static_cast<uint32_t>(gInputBuf[1]) << 8)) : 0;
-                IOLog("Yoga Kbd: regread in reg=%04x done=%u got=%u plen=%u m_irq=%08x\n",
+                // I2c: dump the payload so the register content is visible.
+                static const char digits[] = "0123456789abcdef";
+                char text[11 * 3];
+                uint32_t body = got > 2 ? got - 2 : 0;
+                if (body > 11) body = 11;
+                unsigned used = 0;
+                for (uint32_t i = 0; i < body; ++i) {
+                    if (i) text[used++] = ' ';
+                    text[used++] = digits[gInputBuf[2 + i] >> 4];
+                    text[used++] = digits[gInputBuf[2 + i] & 15u];
+                }
+                text[used] = '\0';
+                IOLog("Yoga Kbd: regread in reg=%04x done=%u got=%u plen=%u m_irq=%08x data=%s\n",
                       static_cast<unsigned>(gKeyboard.inputReg & 0xffffu), done ? 1u : 0u, got,
-                      plen, lastIrq);
+                      plen, lastIrq, text);
             }
             {
                 uint32_t got = 0;
