@@ -214,6 +214,15 @@ void tlmmWr(uint32_t offset, uint32_t value) { tlmm.registers[offset / 4] = valu
 // register sits at +0x4 and bit 0 is the live input level. Never writes TLMM.
 uint32_t gpioLevel(uint32_t num) { return tlmmRd(num * 0x1000 + 0x4) & 1u; }
 
+constexpr uint32_t kPadMask = 0x23fu;     // pull[1:0] + function[5:2] + OE[9]
+constexpr uint32_t kPadInputUp = 0x0003u; // function 0 (GPIO), OE 0 (input), pull up
+constexpr uint32_t kScanPins = 239;       // x1e80100 TLMM 0..238
+
+// CTL is at pin*0x1000 + 0x0 (pull, function, output enable), IN_OUT at +0x4
+// (bit 0 is the live input level). Both helpers only read.
+uint32_t padCtl(uint32_t num) { return tlmmRd(num * 0x1000 + 0x0); }
+uint32_t padIn(uint32_t num) { return tlmmRd(num * 0x1000 + 0x4); }
+
 // geni_se_init: stop every event source and drop the stale status bits.
 void irqClear()
 {
@@ -311,6 +320,20 @@ bool stagePins()
     tlmmWr(kPin0Ctl, (pin0 & ~kPinMask) | kPinValue);
     tlmmWr(kPin1Ctl, (pin1 & ~kPinMask) | kPinValue);
     IOLog("Yoga I2C: pin0 new=%08x pin1 new=%08x\n", tlmmRd(kPin0Ctl), tlmmRd(kPin1Ctl));
+    // I2h: both interrupt pads must be plain GPIO inputs with a pull-up, which
+    // is what the board DTS asks for (kybd_default/tpad_default: gpio67/gpio3,
+    // function gpio, bias-pull-up). Read first: pass67/pass3 is the same test
+    // the 7455 fork makes before it opens the bus, so a zero here explains a
+    // pad that can never be seen dropping.
+    const uint32_t ctl67 = padCtl(kIntGpio);
+    const uint32_t ctl3 = padCtl(kPadIntGpio);
+    IOLog("Yoga I2C: pad old ctl67=%08x in67=%08x ctl3=%08x in3=%08x pass67=%u pass3=%u\n",
+          ctl67, padIn(kIntGpio), ctl3, padIn(kPadIntGpio),
+          (ctl67 & 0x23cu) == 0 ? 1u : 0u, (ctl3 & 0x23cu) == 0 ? 1u : 0u);
+    tlmmWr(kIntGpio * 0x1000 + 0x0, (ctl67 & ~kPadMask) | kPadInputUp);
+    tlmmWr(kPadIntGpio * 0x1000 + 0x0, (ctl3 & ~kPadMask) | kPadInputUp);
+    IOLog("Yoga I2C: pad new ctl67=%08x in67=%08x ctl3=%08x in3=%08x\n",
+          padCtl(kIntGpio), padIn(kIntGpio), padCtl(kPadIntGpio), padIn(kPadIntGpio));
     // I2e self check: raw IN_OUT of both interrupt pads, bit0 is the live level.
     // Printed once so a wrong pad address shows up as a nonsense value instead
     // of a plausible-looking zero in the window counters.
@@ -820,6 +843,19 @@ void logBareReport(uint8_t id, const uint8_t *body, uint32_t len)
     }
 }
 
+// Decimal append for the pad scan line; no printf, so no format risk.
+unsigned appendUInt(char *out, unsigned used, unsigned value)
+{
+    char tmp[8];
+    unsigned n = 0;
+    do {
+        tmp[n++] = static_cast<char>('0' + value % 10u);
+        value /= 10u;
+    } while (value && n < sizeof(tmp));
+    while (n) out[used++] = tmp[--n];
+    return used;
+}
+
 // Steady-state loop: sample GPIO67 every 8 ms; only when the active-low
 // interrupt pad is asserted issue one bare input read (no register address).
 // Report length is the first two little-endian bytes including themselves:
@@ -834,6 +870,11 @@ void keyboardWorker(void *, wait_result_t)
     uint8_t lastBody[kLastBody] = {0};
     uint32_t lastLen = 0;
     uint8_t lastId = 0;
+    // I2h: pad survey state, kept across ticks so a falling edge between two
+    // scans is still counted. Nothing here writes TLMM.
+    static uint8_t scanPrev[kScanPins];
+    static uint16_t scanFall[kScanPins];
+    static bool scanInit = false;
     for (;;) {
         IOSleep(kPollMs);
         ++ticks;
@@ -893,6 +934,19 @@ void keyboardWorker(void *, wait_result_t)
                 }
             }
         }
+        // Read-only pad survey while the expected IRQ pad has never dropped in
+        // this window; it catches an IRQ routed to a different pad and never
+        // writes TLMM.
+        if ((ticks % 8u) == 0 && kbdFalling == 0 && kbdLevel) {
+            for (uint32_t num = 0; num < kScanPins; ++num) {
+                const uint8_t cur = static_cast<uint8_t>(padIn(num) & 1u);
+                if (scanInit && scanPrev[num] && !cur &&
+                    static_cast<uint32_t>(scanFall[num]) != 0xffffu)
+                    ++scanFall[num];
+                scanPrev[num] = cur;
+            }
+            scanInit = true;
+        }
         if ((ticks % kWindowTicks) == 0) {
             IOLog("Yoga Kbd: poll ticks=%llu low=%llu reads=%llu reports=%llu idle=%llu noevt=%llu "
                   "changes=%llu errors=%llu suppressed=%u fall=%llu pad low=%llu\n",
@@ -913,6 +967,20 @@ void keyboardWorker(void *, wait_result_t)
             errors = 0;
             kbdFalling = 0;
             padLow = 0;
+            // Independent line: which pads fell in this window, so an IRQ on a
+            // pad other than 67 shows up by name.
+            char scan[160];
+            unsigned scanUsed = 0;
+            for (uint32_t num = 0; num < kScanPins && scanUsed + 16 < sizeof(scan); ++num) {
+                if (!scanFall[num]) continue;
+                if (scanUsed) scan[scanUsed++] = ' ';
+                scanUsed = appendUInt(scan, scanUsed, num);
+                scan[scanUsed++] = ':';
+                scanUsed = appendUInt(scan, scanUsed, scanFall[num]);
+            }
+            scan[scanUsed] = '\0';
+            IOLog("Yoga Kbd: pinscan %s\n", scanUsed ? scan : "none");
+            for (uint32_t num = 0; num < kScanPins; ++num) scanFall[num] = 0;
         }
     }
 }
