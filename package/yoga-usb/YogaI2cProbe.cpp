@@ -797,6 +797,70 @@ void logReport(uint8_t id, const uint8_t *body, uint32_t len)
     }
 }
 
+// Same three shapes as logReport(), prefixed so the bare-read path and the
+// register-read path stay distinguishable in the log; logReport() itself is
+// untouched.
+void logBareReport(uint8_t id, const uint8_t *body, uint32_t len)
+{
+    if (id == 1 && len >= 9) {
+        IOLog("Yoga Kbd: bare report id=1 mods=%02x keys=%02x %02x %02x %02x %02x %02x\n",
+              static_cast<unsigned>(body[1]), static_cast<unsigned>(body[3]),
+              static_cast<unsigned>(body[4]), static_cast<unsigned>(body[5]),
+              static_cast<unsigned>(body[6]), static_cast<unsigned>(body[7]),
+              static_cast<unsigned>(body[8]));
+    } else if (id == 2 && len >= 3) {
+        const uint32_t flags = body[1] | (static_cast<uint32_t>(body[2]) << 8);
+        IOLog("Yoga Kbd: bare report id=2 flags=%04x\n", flags);
+    } else {
+        static const char digits[] = "0123456789abcdef";
+        char text[12 * 3];
+        const uint32_t shown = len < 12 ? len : 12;
+        unsigned used = 0;
+        for (uint32_t i = 0; i < shown; ++i) {
+            if (i) text[used++] = ' ';
+            text[used++] = digits[body[i] >> 4];
+            text[used++] = digits[body[i] & 15u];
+        }
+        text[used] = '\0';
+        IOLog("Yoga Kbd: bare report id=%u len=%u data=%s\n", static_cast<unsigned>(id), len, text);
+    }
+}
+
+// GET_REPORT(input, report 1): write the four byte command to cmd_reg, then bare
+// recv. byte0 = report_type(1=input)<<4 | report_id(1) = 0x11, byte1 = opcode
+// 0x02, bytes 2-3 = data register little endian (0x6000 here), which is where
+// the device puts the requested report. No retry, no recover: this is a probe.
+void getReport(const HidDesc &desc)
+{
+    static const char digits[] = "0123456789abcdef";
+    uint8_t reply[16] = {0};
+    uint32_t got = 0;
+    uint32_t lastIrq = 0;
+    bool done = false;
+    uint32_t plen = 0;
+    if (desc.valid && desc.cmdReg) {
+        const uint8_t payload[4] = {0x11, 0x02, static_cast<uint8_t>(desc.dataReg & 0xffu),
+                                    static_cast<uint8_t>((desc.dataReg >> 8) & 0xffu)};
+        if (writeRegister(kKeyboardAddr, desc.cmdReg, payload,
+                          static_cast<uint32_t>(sizeof(payload)), &lastIrq)) {
+            lastIrq = 0;
+            done = i2cRead(kKeyboardAddr, reply, 11, &got, &lastIrq);
+        }
+    }
+    if (got >= 2) plen = reply[0] | (static_cast<uint32_t>(reply[1]) << 8);
+    char text[32];
+    uint32_t body = got > 2 ? got - 2 : 0;
+    if (body > 9) body = 9;
+    unsigned used = 0;
+    for (uint32_t i = 0; i < body; ++i) {
+        if (i) text[used++] = ' ';
+        text[used++] = digits[reply[2 + i] >> 4];
+        text[used++] = digits[reply[2 + i] & 15u];
+    }
+    text[used] = '\0';
+    IOLog("Yoga Kbd: getrep done=%u got=%u plen=%u data=%s\n", done ? 1u : 0u, got, plen, text);
+}
+
 // Never returns: one bare read of the input register every 15 ms, decoded only
 // when the report body changes. Idle reads answer plen=0 and log nothing, and a
 // failed read backs off instead of touching the bus again right away.
@@ -805,11 +869,15 @@ void keyboardWorker(void *, wait_result_t)
     const uint32_t length = static_cast<uint32_t>(gKeyboard.maxIn);
     uint64_t polls = 0, reports = 0, changes = 0, errors = 0, ticks = 0;
     uint64_t kbdLowTicks = 0, padLowTicks = 0, kbdFalling = 0;
+    uint64_t bareSeen = 0;
     uint32_t lastKbdLevel = 1;
     uint32_t logged = 0, suppressed = 0;
     uint8_t lastBody[kLastBody] = {0};
     uint32_t lastLen = 0;
     uint8_t lastId = 0;
+    uint8_t lastBareBody[kLastBody] = {0};
+    uint32_t lastBareLen = 0;
+    uint8_t lastBareId = 0;
     for (;;) {
         IOSleep(kPollMs);
         ++ticks;
@@ -866,6 +934,54 @@ void keyboardWorker(void *, wait_result_t)
                 }
             }
         }
+        // I2f: Linux delivers input reports with a bare i2c_master_recv
+        // (i2c_hid_get_input), while a register read is only a state snapshot,
+        // so poll both. Own stack buffer: the two decoders must not share one.
+        {
+            uint8_t bareBuf[16];
+            uint32_t bareGot = 0;
+            uint32_t bareIrq = 0;
+            const bool bareDone = i2cRead(kKeyboardAddr, bareBuf, length, &bareGot, &bareIrq);
+            if (!bareDone || bareGot < 2) {
+                ++errors;
+                if (errors <= 5 || (errors % 200) == 0) {
+                    IOLog("Yoga Kbd: bare error=%llu done=%u got=%u m_irq=%08x\n",
+                          static_cast<unsigned long long>(errors), bareDone ? 1u : 0u, bareGot,
+                          bareIrq);
+                }
+                IOSleep(50);
+            } else {
+                const uint32_t barePlen = bareBuf[0] | (static_cast<uint32_t>(bareBuf[1]) << 8);
+                if (barePlen) {
+                    ++bareSeen;
+                    if (barePlen < 3 || barePlen > bareGot) {
+                        if (errors == 0 || (ticks % 200) == 0)
+                            IOLog("Yoga Kbd: bare odd plen=%u\n", barePlen);
+                        ++errors;
+                    } else {
+                        const uint8_t *bbody = bareBuf + 2;
+                        const uint32_t blen = barePlen - 2;
+                        const uint8_t bid = bbody[0];
+                        bool same = (bid == lastBareId) && (blen == lastBareLen) &&
+                                    (blen <= kLastBody);
+                        if (same) same = memcmp(bbody, lastBareBody, blen) == 0;
+                        if (!same) {
+                            const uint32_t keep = blen <= kLastBody ? blen : kLastBody;
+                            memcpy(lastBareBody, bbody, keep);
+                            lastBareLen = blen;
+                            lastBareId = bid;
+                            if (logged < kWindowLines) {
+                                ++logged;
+                                logBareReport(bid, bbody, blen);
+                            } else {
+                                ++suppressed;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ((ticks % 100) == 0) getReport(gKeyboard);
         if ((ticks % kWindowTicks) == 0) {
             // I2b: two register reads at the window edge, after the poll loop has
             // already drained the bare input buffer for this tick.
@@ -904,19 +1020,21 @@ void keyboardWorker(void *, wait_result_t)
                       plen, lastIrq);
             }
             IOLog("Yoga Kbd: poll ticks=%llu polls=%llu reports=%llu changes=%llu errors=%llu "
-                  "suppressed=%u gpio67 low=%llu fall=%llu pad low=%llu\n",
+                  "suppressed=%u gpio67 low=%llu fall=%llu pad low=%llu bare=%llu\n",
                   static_cast<unsigned long long>(ticks), static_cast<unsigned long long>(polls),
                   static_cast<unsigned long long>(reports),
                   static_cast<unsigned long long>(changes),
                   static_cast<unsigned long long>(errors), suppressed,
                   static_cast<unsigned long long>(kbdLowTicks),
                   static_cast<unsigned long long>(kbdFalling),
-                  static_cast<unsigned long long>(padLowTicks));
+                  static_cast<unsigned long long>(padLowTicks),
+                  static_cast<unsigned long long>(bareSeen));
             logged = 0;
             suppressed = 0;
             kbdLowTicks = 0;
             padLowTicks = 0;
             kbdFalling = 0;
+            bareSeen = 0;
         }
     }
 }
