@@ -155,7 +155,7 @@ constexpr uint32_t kKeyboardDescReg = 0x20;
 constexpr uint8_t kSetPowerOpcode = 0x08;  // HID SET_POWER, payload {0x00, 0x08}
 constexpr uint8_t kResetOpcode = 0x01;     // HID RESET, payload {0x00, 0x01}
 constexpr uint32_t kLastBody = 16;         // last input report body we remember
-constexpr unsigned kPollMs = 15;           // keyboard polling interval
+constexpr unsigned kPollMs = 8;            // keyboard polling interval
 constexpr unsigned kWindowTicks = 2000;    // ~30 s statistics window
 constexpr uint32_t kWindowLines = 60;      // change lines per window
 constexpr uint32_t kIntGpio = 67;          // keyboard IRQ, level-low (thena dtsi)
@@ -705,13 +705,25 @@ void resetDevice(uint32_t address, const HidDesc &desc, const char *tag, uint32_
         done = writeRegister(address, desc.cmdReg, payload, payloadBytes, &lastIrq);
         retried = true;
     }
-    unsigned ackLow = 0;
-    for (unsigned i = 0; i < 100; ++i) {  // 100 ms settle (Linux)
-        if (!gpioLevel(gpioNum)) ++ackLow;
-        IODelay(1000);
+    // Wait for the active-low interrupt pad and a zero-length bare read: that
+    // pair is the reset acknowledgement on this device. Bounded at 130 * 5 ms.
+    unsigned ack = 0, waits = 0;
+    const uint32_t length = static_cast<uint32_t>(desc.maxIn);
+    for (; waits < 130; ++waits) {
+        if (!gpioLevel(gpioNum) && length >= 2 && length <= kMaxInput) {
+            uint8_t ackBuf[kMaxInput] = {0};
+            uint32_t got = 0;
+            uint32_t irq = 0;
+            const bool ok = i2cRead(address, ackBuf, length, &got, &irq);
+            if (!ok || got < 2) break;
+            const uint32_t n = ackBuf[0] | (static_cast<uint32_t>(ackBuf[1]) << 8);
+            if (n == 0) ack = 1;
+            break;  // first frame after RESET is either the ack or a real report
+        }
+        IODelay(5000);
     }
-    IOLog("Yoga I2C: %s reset done=%u m_irq=%08x ack_low=%u/100%s\n", tag, done ? 1u : 0u, lastIrq,
-          ackLow, retried ? " try=1" : "");
+    IOLog("Yoga I2C: %s reset done=%u ack=%u waits=%u m_irq=%08x%s\n", tag, done ? 1u : 0u, ack,
+          waits, lastIrq, retried ? " try=1" : "");
 }
 
 // One bare input read (no register prefix). The first two bytes are the little
@@ -760,6 +772,17 @@ void stagePowerAndInput()
     // I2e: Linux finish_hwreset sends SET_POWER(ON) after RESET for QTEC; ELAN
     // carries NO_WAKEUP_AFTER_RESET, so the touchpad is deliberately skipped.
     powerOn(kKeyboardAddr, gKeyboard, "kbd wake");
+    // The fork re-reads the report descriptor after the post-reset wake; keep
+    // the same step so the device sees the request before its final SET_POWER.
+    if (gKeyboard.valid && gKeyboard.reportLen &&
+        static_cast<uint32_t>(gKeyboard.reportLen) <= kMaxReportDesc) {
+        uint32_t got = 0;
+        uint32_t lastIrq = 0;
+        const bool done = readRegister(kKeyboardAddr, gKeyboard.reportReg, gReportDesc,
+                                       gKeyboard.reportLen, &got, &lastIrq);
+        IOLog("Yoga I2C: kdesc2 len=%u got=%u done=%u m_irq=%08x\n",
+              static_cast<uint32_t>(gKeyboard.reportLen), got, done ? 1u : 0u, lastIrq);
+    }
     readInput(kTouchpadAddr, gTouchpad, "input");
     readInput(kKeyboardAddr, gKeyboard, "kbd input");
     // I2e: QTEC quirk RE_POWER_ON, one more SET_POWER(ON) at the end.
@@ -771,35 +794,6 @@ void stagePowerAndInput()
 // One input report body, already stripped of its two length bytes. ID 1 is the
 // boot keyboard (modifier bitmap plus six USB HID usage page 0x07 key codes),
 // ID 2 the consumer control flags (mute/volume/play/brightness).
-void logReport(uint8_t id, const uint8_t *body, uint32_t len)
-{
-    if (id == 1 && len >= 9) {
-        IOLog("Yoga Kbd: report id=1 mods=%02x keys=%02x %02x %02x %02x %02x %02x\n",
-              static_cast<unsigned>(body[1]), static_cast<unsigned>(body[3]),
-              static_cast<unsigned>(body[4]), static_cast<unsigned>(body[5]),
-              static_cast<unsigned>(body[6]), static_cast<unsigned>(body[7]),
-              static_cast<unsigned>(body[8]));
-    } else if (id == 2 && len >= 3) {
-        const uint32_t flags = body[1] | (static_cast<uint32_t>(body[2]) << 8);
-        IOLog("Yoga Kbd: report id=2 flags=%04x\n", flags);
-    } else {
-        static const char digits[] = "0123456789abcdef";
-        char text[12 * 3];
-        const uint32_t shown = len < 12 ? len : 12;
-        unsigned used = 0;
-        for (uint32_t i = 0; i < shown; ++i) {
-            if (i) text[used++] = ' ';
-            text[used++] = digits[body[i] >> 4];
-            text[used++] = digits[body[i] & 15u];
-        }
-        text[used] = '\0';
-        IOLog("Yoga Kbd: report id=%u len=%u data=%s\n", static_cast<unsigned>(id), len, text);
-    }
-}
-
-// Same three shapes as logReport(), prefixed so the bare-read path and the
-// register-read path stay distinguishable in the log; logReport() itself is
-// untouched.
 void logBareReport(uint8_t id, const uint8_t *body, uint32_t len)
 {
     if (id == 1 && len >= 9) {
@@ -826,58 +820,20 @@ void logBareReport(uint8_t id, const uint8_t *body, uint32_t len)
     }
 }
 
-// GET_REPORT(input, report 1): write the four byte command to cmd_reg, then bare
-// recv. byte0 = report_type(1=input)<<4 | report_id(1) = 0x11, byte1 = opcode
-// 0x02, bytes 2-3 = data register little endian (0x6000 here), which is where
-// the device puts the requested report. No retry, no recover: this is a probe.
-void getReport(const HidDesc &desc)
-{
-    static const char digits[] = "0123456789abcdef";
-    uint8_t reply[16] = {0};
-    uint32_t got = 0;
-    uint32_t lastIrq = 0;
-    bool done = false;
-    uint32_t plen = 0;
-    if (desc.valid && desc.cmdReg) {
-        const uint8_t payload[4] = {0x11, 0x02, static_cast<uint8_t>(desc.dataReg & 0xffu),
-                                    static_cast<uint8_t>((desc.dataReg >> 8) & 0xffu)};
-        if (writeRegister(kKeyboardAddr, desc.cmdReg, payload,
-                          static_cast<uint32_t>(sizeof(payload)), &lastIrq)) {
-            lastIrq = 0;
-            done = i2cRead(kKeyboardAddr, reply, 11, &got, &lastIrq);
-        }
-    }
-    if (got >= 2) plen = reply[0] | (static_cast<uint32_t>(reply[1]) << 8);
-    char text[32];
-    uint32_t body = got > 2 ? got - 2 : 0;
-    if (body > 9) body = 9;
-    unsigned used = 0;
-    for (uint32_t i = 0; i < body; ++i) {
-        if (i) text[used++] = ' ';
-        text[used++] = digits[reply[2 + i] >> 4];
-        text[used++] = digits[reply[2 + i] & 15u];
-    }
-    text[used] = '\0';
-    IOLog("Yoga Kbd: getrep done=%u got=%u plen=%u data=%s\n", done ? 1u : 0u, got, plen, text);
-}
-
-// Never returns: one bare read of the input register every 15 ms, decoded only
-// when the report body changes. Idle reads answer plen=0 and log nothing, and a
-// failed read backs off instead of touching the bus again right away.
+// Steady-state loop: sample GPIO67 every 8 ms; only when the active-low
+// interrupt pad is asserted issue one bare input read (no register address).
+// Report length is the first two little-endian bytes including themselves:
+// 0 is an idle/reset answer, 0xffff means no event, 3..maxIn is a report.
 void keyboardWorker(void *, wait_result_t)
 {
     const uint32_t length = static_cast<uint32_t>(gKeyboard.maxIn);
-    uint64_t polls = 0, reports = 0, changes = 0, errors = 0, ticks = 0;
-    uint64_t kbdLowTicks = 0, padLowTicks = 0, kbdFalling = 0;
-    uint64_t bareSeen = 0;
+    uint64_t ticks = 0, low = 0, reads = 0, reports = 0, idle = 0, noevt = 0;
+    uint64_t changes = 0, errors = 0, kbdFalling = 0, padLow = 0;
     uint32_t lastKbdLevel = 1;
     uint32_t logged = 0, suppressed = 0;
     uint8_t lastBody[kLastBody] = {0};
     uint32_t lastLen = 0;
     uint8_t lastId = 0;
-    uint8_t lastBareBody[kLastBody] = {0};
-    uint32_t lastBareLen = 0;
-    uint8_t lastBareId = 0;
     for (;;) {
         IOSleep(kPollMs);
         ++ticks;
@@ -885,156 +841,78 @@ void keyboardWorker(void *, wait_result_t)
             IOLog("Yoga Kbd: alive ticks=%llu errors=%llu\n",
                   static_cast<unsigned long long>(ticks), static_cast<unsigned long long>(errors));
         }
-        uint32_t got = 0;
-        uint32_t lastIrq = 0;
-        // I2d: the bare read never carried a report, so poll the input register
-        // explicitly. Same buffer, same two-byte length prefix as before.
-        const bool done =
-            readRegister(kKeyboardAddr, gKeyboard.inputReg, gInputBuf, length, &got, &lastIrq);
-        // I2b diagnostics: sample both interrupt pads on every tick, read only.
         const uint32_t kbdLevel = gpioLevel(kIntGpio);
         const uint32_t padLevel = gpioLevel(kPadIntGpio);
-        if (!kbdLevel) ++kbdLowTicks;
-        if (!padLevel) ++padLowTicks;
+        if (!padLevel) ++padLow;
         if (lastKbdLevel && !kbdLevel) ++kbdFalling;
         lastKbdLevel = kbdLevel;
-        if (!done || got < length) {
-            ++errors;
-            if (errors <= 5 || (errors % 200) == 0) {
-                IOLog("Yoga Kbd: poll error=%llu done=%u got=%u m_irq=%08x\n",
-                      static_cast<unsigned long long>(errors), done ? 1u : 0u, got, lastIrq);
-            }
-            IOSleep(50);
-            continue;
-        }
-        ++polls;
-        const uint32_t plen = gInputBuf[0] | (static_cast<uint32_t>(gInputBuf[1]) << 8);
-        if (!plen) {
-            // Idle: nothing to report.
-        } else if (plen < 3 || plen > length) {
-            if (errors == 0 || (polls % 200) == 0) IOLog("Yoga Kbd: odd plen=%u\n", plen);
-        } else {
-            ++reports;
-            const uint8_t *body = gInputBuf + 2;
-            const uint32_t bodyLen = plen - 2;
-            const uint8_t id = body[0];
-            bool same = (id == lastId) && (bodyLen == lastLen) && (bodyLen <= kLastBody);
-            if (same) same = memcmp(body, lastBody, bodyLen) == 0;
-            if (!same) {
-                ++changes;
-                const uint32_t keep = bodyLen <= kLastBody ? bodyLen : kLastBody;
-                memcpy(lastBody, body, keep);
-                lastLen = bodyLen;
-                lastId = id;
-                if (logged < kWindowLines) {
-                    ++logged;
-                    logReport(id, body, bodyLen);
-                } else {
-                    ++suppressed;
-                }
-            }
-        }
-        // I2f: Linux delivers input reports with a bare i2c_master_recv
-        // (i2c_hid_get_input), while a register read is only a state snapshot,
-        // so poll both. Own stack buffer: the two decoders must not share one.
-        {
-            uint8_t bareBuf[16];
-            uint32_t bareGot = 0;
-            uint32_t bareIrq = 0;
-            const bool bareDone = i2cRead(kKeyboardAddr, bareBuf, length, &bareGot, &bareIrq);
-            if (!bareDone || bareGot < 2) {
+        if (!kbdLevel) {
+            ++low;
+            uint8_t buf[kMaxInput] = {0};
+            uint32_t got = 0;
+            uint32_t lastIrq = 0;
+            const bool done = i2cRead(kKeyboardAddr, buf, length, &got, &lastIrq);
+            ++reads;
+            if (!done || got < 2) {
                 ++errors;
                 if (errors <= 5 || (errors % 200) == 0) {
-                    IOLog("Yoga Kbd: bare error=%llu done=%u got=%u m_irq=%08x\n",
-                          static_cast<unsigned long long>(errors), bareDone ? 1u : 0u, bareGot,
-                          bareIrq);
+                    IOLog("Yoga Kbd: poll error=%llu done=%u got=%u m_irq=%08x\n",
+                          static_cast<unsigned long long>(errors), done ? 1u : 0u, got, lastIrq);
                 }
                 IOSleep(50);
             } else {
-                const uint32_t barePlen = bareBuf[0] | (static_cast<uint32_t>(bareBuf[1]) << 8);
-                if (barePlen) {
-                    ++bareSeen;
-                    if (barePlen < 3 || barePlen > bareGot) {
-                        if (errors == 0 || (ticks % 200) == 0)
-                            IOLog("Yoga Kbd: bare odd plen=%u\n", barePlen);
-                        ++errors;
-                    } else {
-                        const uint8_t *bbody = bareBuf + 2;
-                        const uint32_t blen = barePlen - 2;
-                        const uint8_t bid = bbody[0];
-                        bool same = (bid == lastBareId) && (blen == lastBareLen) &&
-                                    (blen <= kLastBody);
-                        if (same) same = memcmp(bbody, lastBareBody, blen) == 0;
-                        if (!same) {
-                            const uint32_t keep = blen <= kLastBody ? blen : kLastBody;
-                            memcpy(lastBareBody, bbody, keep);
-                            lastBareLen = blen;
-                            lastBareId = bid;
-                            if (logged < kWindowLines) {
-                                ++logged;
-                                logBareReport(bid, bbody, blen);
-                            } else {
-                                ++suppressed;
-                            }
+                const uint32_t plen = buf[0] | (static_cast<uint32_t>(buf[1]) << 8);
+                if (!plen) {
+                    ++idle;
+                } else if (plen == 0xffffu) {
+                    ++noevt;
+                } else if (plen < 3 || plen > length) {
+                    ++errors;
+                    if (errors <= 5 || (errors % 200) == 0)
+                        IOLog("Yoga Kbd: odd plen=%u\n", plen);
+                } else {
+                    ++reports;
+                    const uint8_t *body = buf + 2;
+                    const uint32_t bodyLen = plen - 2;
+                    const uint8_t id = body[0];
+                    bool same = (id == lastId) && (bodyLen == lastLen) && (bodyLen <= kLastBody);
+                    if (same) same = memcmp(body, lastBody, bodyLen) == 0;
+                    if (!same) {
+                        ++changes;
+                        const uint32_t keep = bodyLen <= kLastBody ? bodyLen : kLastBody;
+                        memcpy(lastBody, body, keep);
+                        lastLen = bodyLen;
+                        lastId = id;
+                        if (logged < kWindowLines) {
+                            ++logged;
+                            logBareReport(id, body, bodyLen);
+                        } else {
+                            ++suppressed;
                         }
                     }
                 }
             }
         }
-        if ((ticks % 100) == 0) getReport(gKeyboard);
         if ((ticks % kWindowTicks) == 0) {
-            // I2b: two register reads at the window edge, after the poll loop has
-            // already drained the bare input buffer for this tick.
-            {
-                uint32_t got = 0;
-                uint32_t lastIrq = 0;
-                const bool done = readRegister(kKeyboardAddr, gKeyboard.inputReg, gInputBuf,
-                                               length, &got, &lastIrq);
-                const uint32_t plen =
-                    got >= 2 ? (gInputBuf[0] | (static_cast<uint32_t>(gInputBuf[1]) << 8)) : 0;
-                // I2c: dump the payload so the register content is visible.
-                static const char digits[] = "0123456789abcdef";
-                char text[11 * 3];
-                uint32_t body = got > 2 ? got - 2 : 0;
-                if (body > 11) body = 11;
-                unsigned used = 0;
-                for (uint32_t i = 0; i < body; ++i) {
-                    if (i) text[used++] = ' ';
-                    text[used++] = digits[gInputBuf[2 + i] >> 4];
-                    text[used++] = digits[gInputBuf[2 + i] & 15u];
-                }
-                text[used] = '\0';
-                IOLog("Yoga Kbd: regread in reg=%04x done=%u got=%u plen=%u m_irq=%08x data=%s\n",
-                      static_cast<unsigned>(gKeyboard.inputReg & 0xffffu), done ? 1u : 0u, got,
-                      plen, lastIrq, text);
-            }
-            {
-                uint32_t got = 0;
-                uint32_t lastIrq = 0;
-                const bool done = readRegister(kKeyboardAddr, gKeyboard.dataReg, gInputBuf,
-                                               length, &got, &lastIrq);
-                const uint32_t plen =
-                    got >= 2 ? (gInputBuf[0] | (static_cast<uint32_t>(gInputBuf[1]) << 8)) : 0;
-                IOLog("Yoga Kbd: regread data reg=%04x done=%u got=%u plen=%u m_irq=%08x\n",
-                      static_cast<unsigned>(gKeyboard.dataReg & 0xffffu), done ? 1u : 0u, got,
-                      plen, lastIrq);
-            }
-            IOLog("Yoga Kbd: poll ticks=%llu polls=%llu reports=%llu changes=%llu errors=%llu "
-                  "suppressed=%u gpio67 low=%llu fall=%llu pad low=%llu bare=%llu\n",
-                  static_cast<unsigned long long>(ticks), static_cast<unsigned long long>(polls),
-                  static_cast<unsigned long long>(reports),
-                  static_cast<unsigned long long>(changes),
-                  static_cast<unsigned long long>(errors), suppressed,
-                  static_cast<unsigned long long>(kbdLowTicks),
-                  static_cast<unsigned long long>(kbdFalling),
-                  static_cast<unsigned long long>(padLowTicks),
-                  static_cast<unsigned long long>(bareSeen));
+            IOLog("Yoga Kbd: poll ticks=%llu low=%llu reads=%llu reports=%llu idle=%llu noevt=%llu "
+                  "changes=%llu errors=%llu suppressed=%u fall=%llu pad low=%llu\n",
+                  static_cast<unsigned long long>(ticks), static_cast<unsigned long long>(low),
+                  static_cast<unsigned long long>(reads), static_cast<unsigned long long>(reports),
+                  static_cast<unsigned long long>(idle), static_cast<unsigned long long>(noevt),
+                  static_cast<unsigned long long>(changes), static_cast<unsigned long long>(errors),
+                  suppressed, static_cast<unsigned long long>(kbdFalling),
+                  static_cast<unsigned long long>(padLow));
             logged = 0;
             suppressed = 0;
-            kbdLowTicks = 0;
-            padLowTicks = 0;
+            low = 0;
+            reads = 0;
+            reports = 0;
+            idle = 0;
+            noevt = 0;
+            changes = 0;
+            errors = 0;
             kbdFalling = 0;
-            bareSeen = 0;
+            padLow = 0;
         }
     }
 }
